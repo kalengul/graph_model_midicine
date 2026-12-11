@@ -30,6 +30,7 @@ urlpatterns = [
     path('api/v1/', include('contraindications.urls')),
     path('api/v1/', include('logging_system.urls')),
     path('api/v1/', include('combination_checker.urls')),
+    path('api/v1/', include('drug_report.urls')),
 
     # OpenAPI
     path('api/dev/schema/', SpectacularAPIView.as_view(), name='schema'),

@@ -62,6 +62,7 @@ INSTALLED_APPS = [
     'risk_assessments',
     'combination_checker',          # Брутфорс запрещённых комбинаций
     'drf_spectacular',              # Контракт для генерации клиента
+    'drug_report',                  # Модуль приёма приёма результатов
 
 ]
 
