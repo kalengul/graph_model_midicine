@@ -24,13 +24,13 @@ urlpatterns = [
     path('api/v1/', include('drugs.urls')),
     path('api/v1/', include('menu.urls')),
     path('api/v1/', include('ranker.urls')),
-    path("api/v1/risk-assessments/", include("risk_assessments.urls")),
     path('api/v1/', include('medscape_api.urls')),
     path('api/v1/', include('synonyms.urls')),
     path('api/v1/', include('contraindications.urls')),
     path('api/v1/', include('logging_system.urls')),
     path('api/v1/', include('combination_checker.urls')),
-    path('api/v1/', include('drug_report.urls')),
+    path("api/v1/risk-assessments/", include("risk_assessments.urls")),
+    path('api/v1/risk-assessments/', include('drug_report.urls')),
 
     # OpenAPI
     path('api/dev/schema/', SpectacularAPIView.as_view(), name='schema'),
