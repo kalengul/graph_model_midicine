@@ -11,7 +11,14 @@ from rest_framework.views import APIView
 from drugs.utils.custom_response import CustomResponse
 
 from drug_report.serializers import DrugReportSerializer
-from drug_report.utils.utils import ValidationError, parse_json, parse_xml, write_log
+from drug_report.utils.utils import (
+                                        DrugNotFoundError,
+                                        ValidationError,
+                                        parse_json,
+                                        parse_xml,
+                                        resolve_drug_ids,
+                                        write_log,
+                                    )
 
 
 # --- схемы ответов для swagger ------------------------------------------------
@@ -157,6 +164,25 @@ class DrugReportView(APIView):
                 },
                 status=DRF_status.HTTP_400_BAD_REQUEST,
                 message='Ошибка валидации',
+            )
+        
+        # --- 2.5. Проверка существования препаратов в БД ---------------------
+        validated = serializer.validated_data
+        try:
+            resolve_drug_ids(validated['drugs'])
+        except DrugNotFoundError as exc:
+            return CustomResponse(
+                data={
+                    'title': 'Препараты не найдены',
+                    'message': 'Один или несколько препаратов не найдены в БД',
+                    'errorCode': 'DRUG_NOT_FOUND',
+                    'additionalData': {
+                        'missing': exc.missing,
+                        'found': {str(k): v for k, v in exc.found.items()},
+                    },
+                },
+                status=DRF_status.HTTP_400_BAD_REQUEST,
+                message='Препараты не найдены',
             )
 
         # --- 3. Запись в лог -------------------------------------------------

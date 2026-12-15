@@ -1,11 +1,14 @@
 from django.test import TestCase
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
+import re
 
 from drug_report.utils.utils import (
     parse_json, 
     parse_xml, 
     write_log, 
-    ValidationError
+    ValidationError,
+    resolve_drug_ids,
+    DrugNotFoundError
 )
 
 
@@ -102,3 +105,73 @@ class WriteLogTest(TestCase):
         self.assertIn("DrugsFile: drugs.json", line)
         self.assertIn("WeightsFile: weights.xlsx", line)
         self.assertNotIn("\n", line)
+
+class ResolveDrugIdsTest(TestCase):
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_all_found(self, mock_drug):
+        d1 = MagicMock(id=1, drug_name='ибупрофен')
+        d2 = MagicMock(id=2, drug_name='аспирин')
+        mock_drug.objects.filter.return_value.first.side_effect = [d1, d2]
+
+        result = resolve_drug_ids(['ибупрофен', 'аспирин'])
+        self.assertEqual(result, {1: 'ибупрофен', 2: 'аспирин'})
+
+        # Проверяем, что в БД ушли нормализованные значения
+        assert mock_drug.objects.filter.call_args_list == [
+            call(drug_name__iexact='ибупрофен'),
+            call(drug_name__iexact='аспирин'),
+        ]
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_normalization(self, mock_drug):
+        """Названия с пробелами и в разном регистре нормализуются."""
+        d1 = MagicMock(id=1, drug_name='ибупрофен')
+        d2 = MagicMock(id=2, drug_name='аспирин')
+        mock_drug.objects.filter.return_value.first.side_effect = [d1, d2]
+
+        result = resolve_drug_ids(['  ИбуПрофен  ', 'АСПИРИН'])
+        self.assertEqual(result, {1: 'ибупрофен', 2: 'аспирин'})
+
+        assert mock_drug.objects.filter.call_args_list == [
+            call(drug_name__iexact='ибупрофен'),
+            call(drug_name__iexact='аспирин'),
+        ]
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_multiple_internal_spaces(self, mock_drug):
+        """Множественные пробелы внутри схлопываются в один."""
+        d1 = MagicMock(id=1, drug_name='ацетилсалициловая кислота')
+        mock_drug.objects.filter.return_value.first.side_effect = [d1]
+
+        resolve_drug_ids(['  Ацетилсалициловая    кислота  '])
+        mock_drug.objects.filter.assert_called_once_with(
+            drug_name__iexact='ацетилсалициловая кислота'
+        )
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_partial_missing_raises(self, mock_drug):
+        d1 = MagicMock(id=1, drug_name='ибупрофен')
+        mock_drug.objects.filter.return_value.first.side_effect = [d1, None]
+
+        with self.assertRaises(DrugNotFoundError) as ctx:
+            resolve_drug_ids(['ибупрофен', 'Неизвестный'])
+
+        # В missing — исходное имя, как передал пользователь
+        self.assertEqual(ctx.exception.missing, ['Неизвестный'])
+        self.assertEqual(ctx.exception.found, {1: 'ибупрофен'})
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_duplicates_are_deduplicated(self, mock_drug):
+        """Один и тот же препарат под разными регистрами не дублируется в found."""
+        d1 = MagicMock(id=1, drug_name='ибупрофен')
+        mock_drug.objects.filter.return_value.first.side_effect = [d1, d1]
+
+        result = resolve_drug_ids(['Ибупрофен', '  ибупрофен '])
+        self.assertEqual(result, {1: 'ибупрофен'})
+
+    @patch('drug_report.utils.utils.Drug')
+    def test_empty_list(self, mock_drug):
+        result = resolve_drug_ids([])
+        self.assertEqual(result, {})
+        mock_drug.objects.filter.assert_not_called()

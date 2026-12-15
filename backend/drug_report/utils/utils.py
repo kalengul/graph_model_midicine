@@ -4,10 +4,12 @@ import threading
 from datetime import datetime
 from xml.etree import ElementTree as ET
 import logging
+import re
 
 from django.conf import settings
 
 from logging_system.models import SystemState
+from drugs.models import Drug
 
 # --- настройки по умолчанию ---------------------------------------------------
 LOG_DIR = settings.LOG_DIR
@@ -21,6 +23,59 @@ _log_lock = threading.Lock()
 class ValidationError(Exception):
     """Ошибка валидации входных данных."""
     pass
+
+
+# --- проверка наличия препаратов ----------------------------------------------
+
+class DrugNotFoundError(Exception):
+    """Один или несколько препаратов не найдены в БД."""
+
+    def __init__(self, missing: list[str], found: dict[int, str] | None = None):
+        self.missing = missing
+        self.found = found or {}
+        super().__init__(f'Не найдены препараты: {missing}')
+
+def _normalize_drug_name(name: str) -> str:
+    """Нижний регистр, схлопывание пробелов, обрезка по краям."""
+    return re.sub(r"\s+", " ", name.lower()).strip()
+
+def resolve_drug_ids(drug_names: list[str]) -> dict[int, str]:
+    """
+    Проверяет, что все препараты есть в БД (по drug_name__iexact).
+
+    Названия нормализуются перед поиском:
+    - приведение к нижнему регистру
+    - удаление пробелов в начале и в конце
+    - схлопывание множественных пробелов внутри
+
+    Args:
+        drug_names: список названий препаратов (из сериализатора).
+
+    Returns:
+        {drug_id: drug_name} для всех найденных.
+
+    Raises:
+        DrugNotFoundError: если хотя бы один препарат не найден.
+            В exc.missing — список ненайденных (в исходном виде, как передал пользователь),
+            в exc.found — частично найденные.
+    """
+    found: dict[int, str] = {}
+    missing: list[str] = []
+    seen_ids: set[int] = set()
+
+    for name in drug_names:
+        normalized = _normalize_drug_name(name)
+        drug = Drug.objects.filter(drug_name__iexact=normalized).first()
+        if drug is None:
+            missing.append(name)  # исходное имя — понятнее пользователю
+        elif drug.id not in seen_ids:
+            seen_ids.add(drug.id)
+            found[drug.id] = drug.drug_name
+
+    if missing:
+        raise DrugNotFoundError(missing, found=found)
+
+    return found
 
 # --- настройка логгера для записи в .logs -------------------------------------
 
