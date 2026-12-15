@@ -1,14 +1,12 @@
-from drf_spectacular.utils import (
-    OpenApiExample,
-    OpenApiResponse,
-    extend_schema,
-    extend_schema_view,
-    inline_serializer,
-)
+import os
+from django.http import FileResponse, StreamingHttpResponse
 from rest_framework import serializers, status as DRF_status
 from rest_framework.views import APIView
+from rest_framework.response import Response
 
 from drugs.utils.custom_response import CustomResponse
+from accounts.auth import bearer_token_required
+from drug_report.utils.utils import LOG_PATH
 
 from drug_report.serializers import DrugReportSerializer
 from drug_report.utils.utils import (
@@ -20,6 +18,14 @@ from drug_report.utils.utils import (
                                         write_log,
                                     )
 
+from drf_spectacular.utils import (
+    OpenApiExample,
+    OpenApiResponse,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from drf_spectacular.types import OpenApiTypes
 
 # --- схемы ответов для swagger ------------------------------------------------
 
@@ -211,3 +217,102 @@ class DrugReportView(APIView):
             status=DRF_status.HTTP_200_OK,
             message='Отчёт успешно отправлен',
         )
+    
+class DrugReportLogsExportView(APIView):
+    """
+    Экспорт файла логов `drug_report.logs` для скачивания.
+
+    По умолчанию отдаёт файл как text/plain.
+    При `?export=csv` — отдаёт CSV (разделитель `;`, 6 колонок:
+    timestamp, User, Drugs, Comment, DrugsFile, WeightsFile).
+    """
+
+    @extend_schema(
+        operation_id='drug_report_logs_export',
+        tags=['drug_report'],
+        responses={200: OpenApiTypes.BINARY},
+        description=(
+            'Экспорт файла логов отчётов о лекарственных комбинациях '
+            '(`drug_report.logs`). Поддерживает `?export=csv` для выгрузки в CSV.'
+        ),
+    )
+    @bearer_token_required
+    def get(self, request):
+        path = LOG_PATH
+
+        if not os.path.isfile(path):
+            return Response(
+                {'error': 'Файл логов не найден'},
+                status=DRF_status.HTTP_404_NOT_FOUND,
+            )
+        if not os.access(path, os.R_OK):
+            return Response(
+                {'error': 'Нет доступа к файлу логов'},
+                status=DRF_status.HTTP_403_FORBIDDEN,
+            )
+
+        if (request.query_params.get('export') or '').lower() == 'csv':
+            response = StreamingHttpResponse(
+                self._export_csv(path),
+                content_type='text/csv; charset=utf-8',
+            )
+            response['Content-Disposition'] = (
+                f'attachment; filename="{os.path.basename(path)}.csv"'
+            )
+            return response
+
+        try:
+            return FileResponse(
+                open(path, 'rb'),
+                content_type='text/plain',
+                as_attachment=True,
+                filename=os.path.basename(path),
+            )
+        except FileNotFoundError:
+            return Response(
+                {'error': 'Файл логов не найден'},
+                status=DRF_status.HTTP_404_NOT_FOUND,
+            )
+        except OSError:
+            return Response(
+                {'error': 'Не удалось прочитать файл логов'},
+                status=DRF_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+    def _export_csv(self, path: str):
+        """
+        Генератор CSV-строк.
+        Колонки: timestamp;User;Drugs;Comment;DrugsFile;WeightsFile
+        Разделитель `;`, чтобы запятые внутри списка Drugs не ломали колонки.
+        """
+
+        def escape(value: str) -> str:
+            if any(ch in value for ch in (';', '"', '\n', '\r')):
+                return '"' + value.replace('"', '""') + '"'
+            return value
+
+        def parse_line(line: str) -> list[str]:
+            parts = [p.strip() for p in line.split('|')]
+            if len(parts) >= 6:
+                return [
+                    parts[0],
+                    parts[1].removeprefix('User:').strip(),
+                    parts[2].removeprefix('Drugs:').strip(),
+                    parts[3].removeprefix('Comment:').strip(),
+                    parts[4].removeprefix('DrugsFile:').strip(),
+                    parts[5].removeprefix('WeightsFile:').strip(),
+                ]
+            return parts
+
+        def generate():
+            yield '\ufefftimestamp;User;Drugs;Comment;DrugsFile;WeightsFile\n'
+
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    line = line.rstrip('\n')
+                    if not line:
+                        continue
+                    parts = parse_line(line)
+                    yield ';'.join(escape(p) for p in parts) + '\n'
+
+        return generate()
