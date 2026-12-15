@@ -1,0 +1,1 @@
+default_app_config = 'drug_report.apps.DrugReportsConfig'
