@@ -1,15 +1,15 @@
 import json
 import os
+import re
 import threading
 from datetime import datetime
 from xml.etree import ElementTree as ET
 import logging
-import re
 
 from django.conf import settings
 
-from logging_system.models import SystemState
 from drugs.models import Drug
+from logging_system.models import SystemState
 
 # --- настройки по умолчанию ---------------------------------------------------
 LOG_DIR = settings.LOG_DIR
@@ -25,8 +25,6 @@ class ValidationError(Exception):
     pass
 
 
-# --- проверка наличия препаратов ----------------------------------------------
-
 class DrugNotFoundError(Exception):
     """Один или несколько препаратов не найдены в БД."""
 
@@ -35,47 +33,6 @@ class DrugNotFoundError(Exception):
         self.found = found or {}
         super().__init__(f'Не найдены препараты: {missing}')
 
-def _normalize_drug_name(name: str) -> str:
-    """Нижний регистр, схлопывание пробелов, обрезка по краям."""
-    return re.sub(r"\s+", " ", name.lower()).strip()
-
-def resolve_drug_ids(drug_names: list[str]) -> dict[int, str]:
-    """
-    Проверяет, что все препараты есть в БД (по drug_name__iexact).
-
-    Названия нормализуются перед поиском:
-    - приведение к нижнему регистру
-    - удаление пробелов в начале и в конце
-    - схлопывание множественных пробелов внутри
-
-    Args:
-        drug_names: список названий препаратов (из сериализатора).
-
-    Returns:
-        {drug_id: drug_name} для всех найденных.
-
-    Raises:
-        DrugNotFoundError: если хотя бы один препарат не найден.
-            В exc.missing — список ненайденных (в исходном виде, как передал пользователь),
-            в exc.found — частично найденные.
-    """
-    found: dict[int, str] = {}
-    missing: list[str] = []
-    seen_ids: set[int] = set()
-
-    for name in drug_names:
-        normalized = _normalize_drug_name(name)
-        drug = Drug.objects.filter(drug_name__iexact=normalized).first()
-        if drug is None:
-            missing.append(name)  # исходное имя — понятнее пользователю
-        elif drug.id not in seen_ids:
-            seen_ids.add(drug.id)
-            found[drug.id] = drug.drug_name
-
-    if missing:
-        raise DrugNotFoundError(missing, found=found)
-
-    return found
 
 # --- настройка логгера для записи в .logs -------------------------------------
 
@@ -104,7 +61,7 @@ def _dict_no_duplicates(pairs):
 
 
 def parse_json(body: bytes) -> dict:
-    """Парсит JSON. Ключи: drugs, comment."""
+    """Парсит JSON. Ключи: drugs, decision, comment."""
     try:
         return json.loads(body.decode('utf-8'), object_pairs_hook=_dict_no_duplicates)
     except ValidationError as exc:
@@ -115,7 +72,7 @@ def parse_json(body: bytes) -> dict:
 
 def parse_xml(body: bytes) -> dict:
     """
-    Парсит XML в dict с английскими ключами (drugs, comment).
+    Парсит XML в dict с английскими ключами (drugs, decision, comment).
     Ожидается строго один тег для каждого ключа.
     """
     try:
@@ -126,6 +83,8 @@ def parse_xml(body: bytes) -> dict:
     # --- Проверка на дубликаты -----------------------------------------------
     if len(root.findall('Drugs')) > 1:
         raise ValidationError('Тег <Drugs> должен быть указан только один раз')
+    if len(root.findall('Decision')) > 1:
+        raise ValidationError('Тег <Decision> должен быть указан только один раз')
     if len(root.findall('Comment')) > 1:
         raise ValidationError('Тег <Comment> должен быть указан только один раз')
 
@@ -139,6 +98,12 @@ def parse_xml(body: bytes) -> dict:
         elif drugs_node.text and drugs_node.text.strip():
             drugs = [drugs_node.text.strip()]
 
+    # --- Decision ------------------------------------------------------------
+    decision = None
+    decision_node = root.find('Decision')
+    if decision_node is not None and decision_node.text and decision_node.text.strip():
+        decision = decision_node.text.strip()
+
     # --- Comment -------------------------------------------------------------
     comment = None
     comment_node = root.find('Comment')
@@ -147,8 +112,40 @@ def parse_xml(body: bytes) -> dict:
 
     return {
         'drugs': drugs,
+        'decision': decision,
         'comment': comment,
     }
+
+
+# --- нормализация и резолв препаратов -----------------------------------------
+
+def _normalize_drug_name(name: str) -> str:
+    """Нижний регистр, схлопывание пробелов, обрезка по краям."""
+    return re.sub(r"\s+", " ", name.lower()).strip()
+
+
+def resolve_drug_ids(drug_names: list[str]) -> dict[int, str]:
+    """
+    Проверяет, что все препараты есть в БД (по drug_name__iexact).
+    Названия нормализуются перед поиском.
+    """
+    found: dict[int, str] = {}
+    missing: list[str] = []
+    seen_ids: set[int] = set()
+
+    for name in drug_names:
+        normalized = _normalize_drug_name(name)
+        drug = Drug.objects.filter(drug_name__iexact=normalized).first()
+        if drug is None:
+            missing.append(name)
+        elif drug.id not in seen_ids:
+            seen_ids.add(drug.id)
+            found[drug.id] = drug.drug_name
+
+    if missing:
+        raise DrugNotFoundError(missing, found=found)
+
+    return found
 
 
 # --- запись в лог -------------------------------------------------------------
@@ -158,13 +155,13 @@ def _sanitize(value: str) -> str:
     return str(value).replace('\n', ' ').replace('\r', ' ')
 
 
-def write_log(user, drugs: list[str], comment: str) -> str:
+def write_log(user, drugs: list[str], decision: str, comment: str) -> str:
     """
     Дописывает строку в .logs.
-    Формат: timestamp | User: | Drugs: | Comment: | DrugsFile: | WeightsFile:
+
+    Формат:
+        timestamp | User: | Drugs: | Decision: | Comment: | DrugsFile: | WeightsFile:
     """
-    from logging_system.models import SystemState
-    
     try:
         state = SystemState.get_current_state()
         drugs_file = state.drugs_file_name or "N/A"
@@ -174,20 +171,22 @@ def write_log(user, drugs: list[str], comment: str) -> str:
         weights_file = "N/A"
 
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    username = getattr(user, 'username', 'Anonymous') if user and user.is_authenticated else 'Anonymous'
+    username = (
+        getattr(user, 'username', 'Anonymous')
+        if user and user.is_authenticated else 'Anonymous'
+    )
     drugs_str = str(drugs)
     comment_str = comment or "N/A"
 
-    # Собираем части строго в заданном порядке (Rank убран)
     parts = [
         timestamp,
         f"User: {username}",
         f"Drugs: {drugs_str}",
+        f"Decision: {decision}",
         f"Comment: {comment_str}",
         f"DrugsFile: {drugs_file}",
-        f"WeightsFile: {weights_file}"
+        f"WeightsFile: {weights_file}",
     ]
 
     logger.info(" | ".join(parts))
-    
     return " | ".join(parts)

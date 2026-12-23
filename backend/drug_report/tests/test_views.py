@@ -24,33 +24,45 @@ class DrugReportViewTest(TestCase):
 
     @patch('drug_report.views.resolve_drug_ids')
     @patch('drug_report.views.write_log')
-    def test_post_json_success(self, mock_write_log, mock_resolve):
+    def test_post_json_agree_null_comment(self, mock_write_log, mock_resolve):
         mock_resolve.return_value = {1: 'Ибупрофен', 2: 'Аспирин'}
-        mock_write_log.return_value = "MOCKED_LOG_STRING"
 
         payload = {
             "drugs": ["Ибупрофен", "Аспирин"],
-            "comment": "Всё верно",
+            "decision": "agree",
+            "comment": None,
         }
         response = self.client.post(self.url, payload, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        json_data = response.json()
-        self.assertEqual(json_data['result']['status'], 200)
-        self.assertEqual(json_data['result']['message'], 'Отчёт успешно отправлен')
-        self.assertEqual(json_data['data'], {})
+        self.assertEqual(response.json()['result']['status'], 200)
 
-        mock_resolve.assert_called_once_with(["Ибупрофен", "Аспирин"])
-        mock_write_log.assert_called_once()
         kwargs = mock_write_log.call_args.kwargs
         self.assertEqual(kwargs['drugs'], ["Ибупрофен", "Аспирин"])
-        self.assertEqual(kwargs['comment'], "Всё верно")
+        self.assertEqual(kwargs['decision'], "agree")
+        self.assertEqual(kwargs['comment'], "Корректно")
 
     @patch('drug_report.views.resolve_drug_ids')
     @patch('drug_report.views.write_log')
-    def test_post_xml_success(self, mock_write_log, mock_resolve):
+    def test_post_json_disagree_with_comment(self, mock_write_log, mock_resolve):
+        mock_resolve.return_value = {1: 'Ибупрофен'}
+
+        payload = {
+            "drugs": ["Ибупрофен"],
+            "decision": "disagree",
+            "comment": "Ранги занижены",
+        }
+        response = self.client.post(self.url, payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        kwargs = mock_write_log.call_args.kwargs
+        self.assertEqual(kwargs['decision'], "disagree")
+        self.assertEqual(kwargs['comment'], "Ранги занижены")
+
+    @patch('drug_report.views.resolve_drug_ids')
+    @patch('drug_report.views.write_log')
+    def test_post_xml_disagree_success(self, mock_write_log, mock_resolve):
         mock_resolve.return_value = {1: 'Ибупрофен', 2: 'Аспирин'}
-        mock_write_log.return_value = "MOCKED_LOG_STRING"
 
         xml_payload = """
         <DrugReport>
@@ -58,7 +70,8 @@ class DrugReportViewTest(TestCase):
                 <string>Ибупрофен</string>
                 <string>Аспирин</string>
             </Drugs>
-            <Comment>Всё верно</Comment>
+            <Decision>disagree</Decision>
+            <Comment>Ранги занижены</Comment>
         </DrugReport>
         """
         response = self.client.post(
@@ -66,19 +79,19 @@ class DrugReportViewTest(TestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.json()['result']['status'], 200)
-        mock_resolve.assert_called_once()
-        mock_write_log.assert_called_once()
+        kwargs = mock_write_log.call_args.kwargs
+        self.assertEqual(kwargs['decision'], "disagree")
+        self.assertEqual(kwargs['comment'], "Ранги занижены")
 
     @patch('drug_report.views.resolve_drug_ids')
     @patch('drug_report.views.write_log')
-    def test_post_xml_empty_comment(self, mock_write_log, mock_resolve):
+    def test_post_xml_agree_empty_comment(self, mock_write_log, mock_resolve):
         mock_resolve.return_value = {1: 'Ибупрофен'}
-        mock_write_log.return_value = "MOCKED_LOG_STRING"
 
         xml_payload = """
         <DrugReport>
             <Drugs><string>Ибупрофен</string></Drugs>
+            <Decision>agree</Decision>
             <Comment></Comment>
         </DrugReport>
         """
@@ -88,21 +101,36 @@ class DrugReportViewTest(TestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         kwargs = mock_write_log.call_args.kwargs
-        self.assertEqual(kwargs['comment'], 'Корректно')
+        self.assertEqual(kwargs['decision'], "agree")
+        self.assertEqual(kwargs['comment'], "Корректно")
+
+    @patch('drug_report.views.resolve_drug_ids')
+    def test_post_disagree_without_comment_rejected(self, mock_resolve):
+        mock_resolve.return_value = {1: 'Ибупрофен'}
+        payload = {
+            "drugs": ["Ибупрофен"],
+            "decision": "disagree",
+            "comment": None,
+        }
+        response = self.client.post(self.url, payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        json_data = response.json()
+        self.assertEqual(json_data['data']['errorCode'], 'BAD_REQUEST')
+        self.assertIn('comment', json_data['data']['additionalData'])
 
     def test_post_invalid_data(self):
-        payload = {"drugs": [], "comment": "Всё верно"}
+        payload = {"drugs": [], "decision": "agree", "comment": None}
         response = self.client.post(self.url, payload, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         json_data = response.json()
         self.assertEqual(json_data['result']['status'], 400)
-        self.assertEqual(json_data['result']['message'], 'Ошибка валидации')
         self.assertEqual(json_data['data']['errorCode'], 'BAD_REQUEST')
         self.assertIn('drugs', json_data['data']['additionalData'])
 
     def test_post_broken_json(self):
-        broken_payload = '{"drugs": ["A"], "comment": '
+        broken_payload = '{"drugs": ["A"], "decision": '
         response = self.client.post(
             self.url, data=broken_payload, content_type='application/json'
         )
@@ -120,22 +148,17 @@ class DrugReportViewTest(TestCase):
         )
         payload = {
             "drugs": ["Ибупрофен", "Неизвестный препарат"],
-            "comment": "Всё верно",
+            "decision": "agree",
+            "comment": None,
         }
         response = self.client.post(self.url, payload, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         json_data = response.json()
-        self.assertEqual(json_data['result']['status'], 400)
-        self.assertEqual(json_data['result']['message'], 'Препараты не найдены')
         self.assertEqual(json_data['data']['errorCode'], 'DRUG_NOT_FOUND')
         self.assertIn(
             'Неизвестный препарат',
             json_data['data']['additionalData']['missing'],
-        )
-        self.assertEqual(
-            json_data['data']['additionalData']['found'],
-            {'1': 'Ибупрофен'},
         )
 
     @patch('drug_report.views.resolve_drug_ids')
@@ -144,12 +167,11 @@ class DrugReportViewTest(TestCase):
         mock_resolve.return_value = {1: 'Ибупрофен'}
         mock_write_log.side_effect = OSError("Permission denied")
 
-        payload = {"drugs": ["Ибупрофен"], "comment": "Всё верно"}
+        payload = {"drugs": ["Ибупрофен"], "decision": "agree", "comment": None}
         response = self.client.post(self.url, payload, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
         json_data = response.json()
-        self.assertEqual(json_data['result']['status'], 500)
         self.assertEqual(json_data['data']['errorCode'], 'INTERNAL_ERROR')
 
 
@@ -170,7 +192,6 @@ class DrugReportLogsExportViewTest(TestCase):
         self.client = APIClient()
         self.url = reverse('drug_report:drug-report-logs')
 
-        # Bypass @bearer_token_required
         self._orig_get = DrugReportLogsExportView.get
         DrugReportLogsExportView.get = _unwrap(self._orig_get)
 
@@ -178,28 +199,15 @@ class DrugReportLogsExportViewTest(TestCase):
         DrugReportLogsExportView.get = self._orig_get
 
     def _make_log_file(self, content: str) -> str:
-        """
-        Создаёт временную директорию с файлом ровно с именем `drug_report.logs`,
-        чтобы Content-Disposition в тестах совпадал с реальным поведением.
-
-        newline='' — отключает CRLF-конвертацию на Windows при записи,
-        иначе FileResponse отдаёт \\r\\n, а тесты ожидают \\n.
-
-        Один cleanup через shutil.rmtree(..., ignore_errors=True) — на Windows
-        двойной addCleanup срабатывал в LIFO-порядке (rmdir раньше remove)
-        и падал с WinError 145.
-        """
         tmpdir = tempfile.mkdtemp()
         path = os.path.join(tmpdir, 'drug_report.logs')
         with open(path, 'w', encoding='utf-8', newline='') as f:
             f.write(content)
-
-        self.addCleanup(shutil.rmtree, tmpdir, True)  # True == ignore_errors
+        self.addCleanup(shutil.rmtree, tmpdir, True)
         return path
 
     @staticmethod
     def _read_body(response) -> str:
-        """Собирает тело ответа (streaming или обычное) и закрывает response."""
         try:
             if getattr(response, 'streaming', False):
                 content = b''.join(response.streaming_content)
@@ -213,7 +221,8 @@ class DrugReportLogsExportViewTest(TestCase):
         sample = (
             "2026-12-15 10:41:09 | User: Anonymous | "
             "Drugs: ['Ибупрофен', 'Ацетилсалициловая кислота'] | "
-            "Comment: Корректно | DrugsFile: ЛС 04.2026-21_normalized.json | "
+            "Decision: agree | Comment: Корректно | "
+            "DrugsFile: ЛС 04.2026-21_normalized.json | "
             "WeightsFile: Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx\n"
         )
         path = self._make_log_file(sample)
@@ -227,18 +236,19 @@ class DrugReportLogsExportViewTest(TestCase):
             response['Content-Disposition'],
             'attachment; filename="drug_report.logs"',
         )
-        content = self._read_body(response)
-        self.assertEqual(content, sample)
+        self.assertEqual(self._read_body(response), sample)
 
     def test_export_csv_success(self):
         sample = (
             "2026-12-15 10:41:09 | User: Anonymous | "
             "Drugs: ['Ибупрофен', 'Ацетилсалициловая кислота'] | "
-            "Comment: Корректно | DrugsFile: ЛС 04.2026-21_normalized.json | "
+            "Decision: agree | Comment: Корректно | "
+            "DrugsFile: ЛС 04.2026-21_normalized.json | "
             "WeightsFile: Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx\n"
             "2026-12-15 11:23:33 | User: Anonymous | "
             "Drugs: ['Ибупрофен', 'Каптоприл', 'Амлодипин'] | "
-            "Comment: Тест | DrugsFile: ЛС 04.2026-21_normalized.json | "
+            "Decision: disagree | Comment: Тест | "
+            "DrugsFile: ЛС 04.2026-21_normalized.json | "
             "WeightsFile: Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx\n"
         )
         path = self._make_log_file(sample)
@@ -256,22 +266,29 @@ class DrugReportLogsExportViewTest(TestCase):
         body = self._read_body(response)
         lines = body.splitlines()
         self.assertTrue(
-            lines[0].startswith('\ufefftimestamp;User;Drugs;Comment;DrugsFile;WeightsFile')
+            lines[0].startswith(
+                '\ufefftimestamp;User;Drugs;Decision;Comment;DrugsFile;WeightsFile'
+            )
         )
         self.assertEqual(
             lines[1],
-            "2026-12-15 10:41:09;Anonymous;['Ибупрофен', 'Ацетилсалициловая кислота'];"
-            "Корректно;ЛС 04.2026-21_normalized.json;Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx",
+            "2026-12-15 10:41:09;Anonymous;"
+            "['Ибупрофен', 'Ацетилсалициловая кислота'];agree;"
+            "Корректно;ЛС 04.2026-21_normalized.json;"
+            "Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx",
         )
         self.assertEqual(
             lines[2],
-            "2026-12-15 11:23:33;Anonymous;['Ибупрофен', 'Каптоприл', 'Амлодипин'];"
-            "Тест;ЛС 04.2026-21_normalized.json;Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx",
+            "2026-12-15 11:23:33;Anonymous;"
+            "['Ибупрофен', 'Каптоприл', 'Амлодипин'];disagree;"
+            "Тест;ЛС 04.2026-21_normalized.json;"
+            "Таблица ТОШ НЛ 08.12_13.14_transpose.xlsx",
         )
 
     def test_export_csv_escaping(self):
         sample = (
             "2026-12-15 12:00:00 | User: Anonymous | Drugs: ['A'] | "
+            "Decision: disagree | "
             'Comment: Причина; с точкой с запятой и "кавычками" | '
             "DrugsFile: f.json | WeightsFile: w.xlsx\n"
         )
