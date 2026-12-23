@@ -1,23 +1,7 @@
 import os
+
 from django.http import FileResponse, StreamingHttpResponse
-from rest_framework import serializers, status as DRF_status
-from rest_framework.views import APIView
-from rest_framework.response import Response
-
-from drugs.utils.custom_response import CustomResponse
-from accounts.auth import bearer_token_required
-from drug_report.utils.utils import LOG_PATH
-
-from drug_report.serializers import DrugReportSerializer
-from drug_report.utils.utils import (
-                                        DrugNotFoundError,
-                                        ValidationError,
-                                        parse_json,
-                                        parse_xml,
-                                        resolve_drug_ids,
-                                        write_log,
-                                    )
-
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiExample,
     OpenApiResponse,
@@ -25,7 +9,24 @@ from drf_spectacular.utils import (
     extend_schema_view,
     inline_serializer,
 )
-from drf_spectacular.types import OpenApiTypes
+from rest_framework import serializers, status as DRF_status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from drugs.utils.custom_response import CustomResponse
+from accounts.auth import bearer_token_required
+
+from drug_report.serializers import DrugReportSerializer
+from drug_report.utils.utils import (
+    LOG_PATH,
+    DrugNotFoundError,
+    ValidationError,
+    parse_json,
+    parse_xml,
+    resolve_drug_ids,
+    write_log,
+)
+
 
 # --- схемы ответов для swagger ------------------------------------------------
 
@@ -67,23 +68,50 @@ DrugReportSuccessResponseInline = inline_serializer(
 
 DRUG_REPORT_EXAMPLES = [
     OpenApiExample(
-        name='JSON request',
+        name='JSON agree (comment=null)',
         value={
             'drugs': ['Ибупрофен', 'Аспирин'],
-            'comment': 'Всё верно',
+            'decision': 'agree',
+            'comment': None,
         },
         request_only=True,
         media_type='application/json',
     ),
     OpenApiExample(
-        name='XML request',
+        name='JSON disagree (comment обязателен)',
+        value={
+            'drugs': ['Ибупрофен', 'Аспирин'],
+            'decision': 'disagree',
+            'comment': 'Ранги занижены',
+        },
+        request_only=True,
+        media_type='application/json',
+    ),
+    OpenApiExample(
+        name='XML agree (пустой Comment)',
         value=(
             '<DrugReport>\n'
             '  <Drugs>\n'
             '    <string>Ибупрофен</string>\n'
             '    <string>Аспирин</string>\n'
             '  </Drugs>\n'
-            '  <Comment>Всё верно</Comment>\n'
+            '  <Decision>agree</Decision>\n'
+            '  <Comment></Comment>\n'
+            '</DrugReport>'
+        ),
+        request_only=True,
+        media_type='application/xml',
+    ),
+    OpenApiExample(
+        name='XML disagree',
+        value=(
+            '<DrugReport>\n'
+            '  <Drugs>\n'
+            '    <string>Ибупрофен</string>\n'
+            '    <string>Аспирин</string>\n'
+            '  </Drugs>\n'
+            '  <Decision>disagree</Decision>\n'
+            '  <Comment>Ранги занижены</Comment>\n'
             '</DrugReport>'
         ),
         request_only=True,
@@ -132,7 +160,7 @@ def _detect_format(request) -> str:
                 response=CustomErrorResponseInline,
                 description='Внутренняя ошибка сервера',
             ),
-        }
+        },
     ),
 )
 class DrugReportView(APIView):
@@ -171,7 +199,7 @@ class DrugReportView(APIView):
                 status=DRF_status.HTTP_400_BAD_REQUEST,
                 message='Ошибка валидации',
             )
-        
+
         # --- 2.5. Проверка существования препаратов в БД ---------------------
         validated = serializer.validated_data
         try:
@@ -193,10 +221,10 @@ class DrugReportView(APIView):
 
         # --- 3. Запись в лог -------------------------------------------------
         try:
-            validated = serializer.validated_data
-            line = write_log(
+            write_log(
                 user=request.user,
                 drugs=validated['drugs'],
+                decision=validated['decision'],
                 comment=validated['comment'],
             )
         except OSError as exc:
@@ -217,14 +245,19 @@ class DrugReportView(APIView):
             status=DRF_status.HTTP_200_OK,
             message='Отчёт успешно отправлен',
         )
-    
+
+
+# ---------------------------------------------------------------------------
+# Экспорт логов
+# ---------------------------------------------------------------------------
+
 class DrugReportLogsExportView(APIView):
     """
     Экспорт файла логов `drug_report.logs` для скачивания.
 
     По умолчанию отдаёт файл как text/plain.
-    При `?export=csv` — отдаёт CSV (разделитель `;`, 6 колонок:
-    timestamp, User, Drugs, Comment, DrugsFile, WeightsFile).
+    При `?export=csv` — отдаёт CSV (разделитель `;`, 7 колонок:
+    timestamp, User, Drugs, Decision, Comment, DrugsFile, WeightsFile).
     """
 
     @extend_schema(
@@ -282,8 +315,7 @@ class DrugReportLogsExportView(APIView):
     def _export_csv(self, path: str):
         """
         Генератор CSV-строк.
-        Колонки: timestamp;User;Drugs;Comment;DrugsFile;WeightsFile
-        Разделитель `;`, чтобы запятые внутри списка Drugs не ломали колонки.
+        Колонки: timestamp;User;Drugs;Decision;Comment;DrugsFile;WeightsFile
         """
 
         def escape(value: str) -> str:
@@ -293,11 +325,23 @@ class DrugReportLogsExportView(APIView):
 
         def parse_line(line: str) -> list[str]:
             parts = [p.strip() for p in line.split('|')]
+            if len(parts) >= 7:
+                return [
+                    parts[0],
+                    parts[1].removeprefix('User:').strip(),
+                    parts[2].removeprefix('Drugs:').strip(),
+                    parts[3].removeprefix('Decision:').strip(),
+                    parts[4].removeprefix('Comment:').strip(),
+                    parts[5].removeprefix('DrugsFile:').strip(),
+                    parts[6].removeprefix('WeightsFile:').strip(),
+                ]
+            # обратная совместимость со старым форматом (без Decision)
             if len(parts) >= 6:
                 return [
                     parts[0],
                     parts[1].removeprefix('User:').strip(),
                     parts[2].removeprefix('Drugs:').strip(),
+                    'N/A',
                     parts[3].removeprefix('Comment:').strip(),
                     parts[4].removeprefix('DrugsFile:').strip(),
                     parts[5].removeprefix('WeightsFile:').strip(),
@@ -305,8 +349,7 @@ class DrugReportLogsExportView(APIView):
             return parts
 
         def generate():
-            yield '\ufefftimestamp;User;Drugs;Comment;DrugsFile;WeightsFile\n'
-
+            yield '\ufefftimestamp;User;Drugs;Decision;Comment;DrugsFile;WeightsFile\n'
             with open(path, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
                     line = line.rstrip('\n')

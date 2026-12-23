@@ -9,13 +9,22 @@ class DrugReportSerializer(serializers.Serializer):
         allow_empty=False,
         help_text='Комбинация препаратов (список строк)',
     )
-    
+
+    decision = serializers.ChoiceField(
+        choices=['agree', 'disagree'],
+        required=True,
+        help_text='"agree" или "disagree"',
+    )
+
     comment = serializers.CharField(
         required=False,
         allow_blank=True,
         allow_null=True,
-        default='Корректно',
-        help_text='"Всё верно", "Причина некорректности" или пусто (тогда "Корректно")',
+        default=None,
+        help_text=(
+            'Обязателен при decision="disagree". '
+            'При decision="agree" можно null (тогда сохраняется "Корректно")'
+        ),
     )
 
     def validate_drugs(self, value):
@@ -26,8 +35,21 @@ class DrugReportSerializer(serializers.Serializer):
             )
         return cleaned
 
-    def validate_comment(self, value):
-        # Если пришел None (из XML) или пустая строка/пробелы (из JSON/XML)
-        if value is None or not value.strip():
-            return 'Корректно'
-        return value.strip()
+    def validate(self, attrs):
+        decision = attrs.get('decision')
+        comment = attrs.get('comment')
+
+        if decision == 'disagree':
+            if comment is None or not comment.strip():
+                raise serializers.ValidationError(
+                    {'comment': 'При decision="disagree" поле comment обязательно'}
+                )
+            attrs['comment'] = comment.strip()
+
+        elif decision == 'agree':
+            if comment is None or not comment.strip():
+                attrs['comment'] = 'Корректно'
+            else:
+                attrs['comment'] = comment.strip()
+
+        return attrs
